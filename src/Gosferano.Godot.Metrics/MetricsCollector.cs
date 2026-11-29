@@ -32,6 +32,20 @@ internal sealed class MetricsCollector : IDisposable
     private long _lastCollectTimestamp;
     private int _disposed;
 
+    // Copy-on-write views of _instruments' values, rebuilt only when an instrument is added or removed.
+    // ConcurrentDictionary.Values copies into a fresh List and wraps it in a ReadOnlyCollection on every
+    // call, and a cycle asked for it twice and then filtered it into an array; instruments appear at startup
+    // and then stay, so rebuilding on change costs nothing per cycle.
+    private int _instrumentsVersion;
+    private int _viewVersion = -1;
+    private InstrumentAggregator[] _all = [];
+    private InstrumentAggregator[] _observables = [];
+
+    // The size the last cycle's snapshot came out at, so the next one is allocated once at the right size
+    // rather than growing through five resizes. A cycle still hands out its own dictionary — callers may
+    // hold a snapshot, so it cannot be a buffer that the next cycle overwrites.
+    private int _lastSnapshotSize;
+
     public MetricsCollector(
         GodotMetricsOptions options,
         IMonitorAdapter adapter,
@@ -138,6 +152,8 @@ internal sealed class MetricsCollector : IDisposable
             return;
         }
 
+        Interlocked.Increment(ref _instrumentsVersion);
+
         aggregator.Initialize();
         listener.EnableMeasurementEvents(instrument, aggregator);
 
@@ -159,6 +175,8 @@ internal sealed class MetricsCollector : IDisposable
         {
             return;
         }
+
+        Interlocked.Increment(ref _instrumentsVersion);
 
         foreach (string id in aggregator.Close())
         {
@@ -189,18 +207,18 @@ internal sealed class MetricsCollector : IDisposable
                 return;
             }
 
-            var observables = _instruments.Values.Where(aggregator => aggregator.IsObservable).ToArray();
+            RefreshViews();
 
-            foreach (var aggregator in observables)
+            foreach (var aggregator in _observables)
             {
                 aggregator.BeginObservation();
             }
 
             _listener.RecordObservableInstruments();
 
-            var values = new Dictionary<string, double>(StringComparer.Ordinal);
+            var values = new Dictionary<string, double>(_lastSnapshotSize, StringComparer.Ordinal);
 
-            foreach (var aggregator in _instruments.Values)
+            foreach (var aggregator in _all)
             {
                 if (aggregator.IsObservable)
                 {
@@ -211,7 +229,23 @@ internal sealed class MetricsCollector : IDisposable
             }
 
             _lastCollectTimestamp = now;
+            _lastSnapshotSize = values.Count;
             Volatile.Write(ref _snapshot, values);
         }
+    }
+
+    /// <summary>Rebuilds the cached instrument views if one has been added or removed since the last cycle.</summary>
+    private void RefreshViews()
+    {
+        int version = Volatile.Read(ref _instrumentsVersion);
+
+        if (version == _viewVersion)
+        {
+            return;
+        }
+
+        _all = [.. _instruments.Values];
+        _observables = [.. _all.Where(aggregator => aggregator.IsObservable)];
+        _viewVersion = version;
     }
 }

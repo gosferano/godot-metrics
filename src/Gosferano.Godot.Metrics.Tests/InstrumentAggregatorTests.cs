@@ -346,6 +346,48 @@ public class InstrumentAggregatorTests : IDisposable
         Assert.Equal(250, count.Read());
     }
 
+    [Fact]
+    public void ObservingAndCollecting_WalksEverySeriesWithoutAllocating()
+    {
+        // Arrange
+        var histogram = _meter.CreateHistogram<double>("system.duration", "ms");
+        var aggregator = Create(histogram, InstrumentKind.Histogram, ["system"]);
+        aggregator.Initialize();
+
+        // Several series, so a walk that allocated per series would allocate more than one of them.
+        string[] systems = ["Movement", "Migration", "Regrowth", "Climate", "Tasks"];
+
+        foreach (string system in systems)
+        {
+            aggregator.Record(1, new ReadOnlySpan<KeyValuePair<string, object?>>(
+                [new KeyValuePair<string, object?>("system", system)]
+            ));
+        }
+
+        // Sized and filled by a first pass, so the measured passes neither grow it nor rehash a new key.
+        var values = new Dictionary<string, double>(systems.Length * 4, StringComparer.Ordinal);
+        aggregator.BeginObservation();
+        aggregator.EndObservation();
+        aggregator.Collect(1, values);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+
+        for (var i = 0; i < 100; i++)
+        {
+            aggregator.BeginObservation();
+            aggregator.EndObservation();
+            aggregator.Collect(1, values);
+        }
+
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        // Assert
+        // Zero rather than a budget: the walks used to ask ConcurrentDictionary.Values for a fresh List and
+        // ReadOnlyCollection three times a cycle, and any budget wide enough to feel safe would have passed.
+        Assert.Equal(0, allocated);
+    }
+
     private InstrumentAggregator Create(
         Instrument instrument,
         InstrumentKind kind,
