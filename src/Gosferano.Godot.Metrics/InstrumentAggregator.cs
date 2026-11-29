@@ -35,6 +35,13 @@ internal sealed class InstrumentAggregator
     private readonly ConcurrentDictionary<SplitKey, SeriesEntry> _splitCache = new();
     private readonly object _gate = new();
 
+    // Copy-on-write view of _series' values: replaced under _gate when a series is created, read without
+    // locking by the three walks below. ConcurrentDictionary.Values copies every value into a fresh List and
+    // wraps it in a ReadOnlyCollection on each call, and a collect cycle walks these three times per
+    // instrument — which made it the largest remaining allocation in a game using this library. Series are
+    // created once per tag combination and then never again, so copying on write costs nothing that repeats.
+    private SeriesEntry[] _entries = [];
+
     private int _distinctSeries;
     private bool _capWarned;
     private bool _closed;
@@ -123,7 +130,7 @@ internal sealed class InstrumentAggregator
 
     public void BeginObservation()
     {
-        foreach (var entry in _series.Values)
+        foreach (var entry in Volatile.Read(ref _entries))
         {
             entry.Series.BeginObservation();
         }
@@ -131,7 +138,7 @@ internal sealed class InstrumentAggregator
 
     public void EndObservation()
     {
-        foreach (var entry in _series.Values)
+        foreach (var entry in Volatile.Read(ref _entries))
         {
             entry.Series.EndObservation();
         }
@@ -144,7 +151,7 @@ internal sealed class InstrumentAggregator
     {
         Span<double> buffer = stackalloc double[8];
 
-        foreach (var entry in _series.Values)
+        foreach (var entry in Volatile.Read(ref _entries))
         {
             var slice = buffer[..entry.Ids.Length];
             entry.Series.Collect(elapsedSeconds, slice);
@@ -245,6 +252,7 @@ internal sealed class InstrumentAggregator
             var ids = series.Stats.Select(stat => BaseId + key + stat.Suffix).ToArray();
             var entry = new SeriesEntry(key, series, ids);
             _series[key] = entry;
+            Volatile.Write(ref _entries, [.. _series.Values]);
 
             for (var i = 0; i < ids.Length; i++)
             {
